@@ -9,6 +9,7 @@ import {
   normalizeEmail,
   updateUserPassword,
 } from "../auth/users.ts";
+import { createAuthAlertThreshold } from "../observability/authAlerts.ts";
 import type { Dependencies } from "../dependencies.ts";
 import { safeReturnTo } from "../auth/accessControl.ts";
 import {
@@ -52,7 +53,7 @@ import {
 
 import { sendErrorPage } from "../errors.ts";
 
-import {
+import {  
   renderLoginPage,
   renderMfaRecoveryPage,
   renderPasswordResetCompletePage,
@@ -71,24 +72,49 @@ type AuthenticationLogFields = {
   [key: string]: unknown;
 };
 
+
+
+
+export function createAuthRouter(deps: Dependencies): Router {
+  const { db, appOrigin } = deps;
+  const router = Router();
+  const recordFailedLogin = createAuthAlertThreshold({
+  signal: "failed_logins",
+  threshold: 3,
+  windowSeconds: 5 * 60,
+});
+
+const recordPasswordResetRequest = createAuthAlertThreshold({
+  signal: "password_reset_requests",
+  threshold: 3,
+  windowSeconds: 10 * 60,
+});
+
 function logAuthenticationEvent(
   req: Request,
   res: Response,
   eventName: "login_attempt" | "password_reset_request",
   fields: AuthenticationLogFields,
 ): void {
+  const requestId = res.locals.requestId;
+  const userId = fields.userId ?? null;
+
   logEvent(eventName, {
     ...fields,
-    requestId: res.locals.requestId,
+    requestId,
     sourceIp: clientIpKey(req),
-    userId: fields.userId ?? null,
+    userId,
     outcome: fields.success ? "success" : "failure",
   });
-}
 
-export function createAuthRouter(deps: Dependencies): Router {
-  const { db, appOrigin } = deps;
-  const router = Router();
+  if (eventName === "login_attempt" && !fields.success) {
+    recordFailedLogin(req, requestId, userId);
+  }
+
+  if (eventName === "password_reset_request") {
+    recordPasswordResetRequest(req, requestId, userId);
+  }
+}
 
   const loginRateLimiter = createRateLimiter({
   windowSeconds: 15 * 60,
